@@ -1,201 +1,181 @@
-// Simulator + tests for main.ts.  Run: node test.ts
-// (node >= 22 strips types natively; no dependencies.)
-//
-// Match model: 30 orders (size uniform 1..5, per-unit cap uniform
-// 8..28), each bot starts with 24 capacity, lowest valid bid
-// (> 3, <= cap, capacity sufficient) wins at its own bid, ties to the
-// seat-0 bot; the same orders are replayed with seats swapped and
-// profits summed over both passes.
-import { bid, resetMemory, PARAMS } from "./main.ts";
+/**
+ * Simulation tests for the sealed-bid strategy.
+ *
+ * Arena: 30 orders per match, two seats, capacity 90 each.
+ * Each order has size 5-15 and a unit price of 6-20, so
+ * value = size * unitPrice and densities vary a lot — selectivity
+ * is worth real money. Reserve price is 35% of value. First price,
+ * ties go to the opponent (conservative for us).
+ *
+ * Baselines:
+ *  - greedy: bids 85% of value whenever the order fits.
+ *  - markup: bids a fixed 65% of value whenever the order fits.
+ *  - random: bids a uniform 40%-95% of value (seeded PRNG, test
+ *    only — the strategy itself contains no randomness).
+ *
+ * A match is "won" when our total profit (value - bid over won
+ * orders) exceeds the opponent's. We require a clear majority win
+ * rate and higher average profit against every baseline, plus
+ * determinism and capacity/budget compliance.
+ */
+import { SealedBidStrategy } from "./main.ts";
+import type { AuctionState, HistoryEntry, Order } from "./main.ts";
 
-type Order = { size: number; cap: number };
-type BotFn = (ctx: {
-  order: Order; myCap: number; oppCap: number; round: number;
-  ordersLeft: number; seat: number; history: unknown[];
-}) => number | null;
-
-function mulberry(seed: number) {
+// Deterministic PRNG for the test harness only.
+function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-function genOrders(seed: number): Order[] {
-  const r = mulberry(seed);
-  return Array.from({ length: 30 }, () => ({
-    size: 1 + Math.floor(r() * 5),
-    cap: 8 + r() * 20,
-  }));
-}
+const TOTAL_ROUNDS = 30;
+const CAPACITY = 90;
 
-/** One pass. bots[0] holds tie priority. Returns profits. */
-function playPass(
-  orders: Order[], bots: [BotFn, BotFn], withHistory: boolean,
-): [number, number] {
-  const caps = [24, 24];
-  const profit = [0, 0];
-  const history: unknown[] = [];
-  orders.forEach((order, round) => {
-    const bids = bots.map((fn, i) =>
-      fn({
-        order, myCap: caps[i], oppCap: caps[1 - i], round,
-        ordersLeft: orders.length - round, seat: i,
-        history: withHistory ? history : [],
-      }));
-    let winner = -1;
-    let winBid = Infinity;
-    bids.forEach((b, i) => {
-      if (b === null || b <= 3 || b > order.cap || order.size > caps[i])
-        return;
-      if (b < winBid) { winBid = b; winner = i; } // seat 0 wins ties
-    });
-    if (winner >= 0) {
-      caps[winner] -= order.size;
-      profit[winner] += (winBid - 3) * order.size;
-    }
-    history.push({
-      round, size: order.size, cap: order.cap,
-      winner: winner === -1 ? null : winner === 0 ? "seat0" : "seat1",
-      winningBid: winner === -1 ? null : winBid,
-    });
-  });
-  return profit as [number, number];
-}
-
-/** Two passes, seats swapped. Returns [ourProfit, oppProfit]. */
-function playMatch(
-  orders: Order[], opp: BotFn, withHistory: boolean,
-): [number, number] {
-  const ours: BotFn = (ctx) =>
-    bid({
-      order: { size: ctx.order.size, priceCap: ctx.order.cap },
-      myCapacity: ctx.myCap,
-      opponentCapacity: ctx.oppCap,
-      round: ctx.round,
-      ordersLeft: ctx.ordersLeft,
-      seat: ctx.seat,
-      // Translate history into our perspective.
-      history: ctx.history.map((h) => {
-        const ho = h as Record<string, unknown>;
-        const iWon =
-          (ctx.seat === 0 && ho.winner === "seat0") ||
-          (ctx.seat === 1 && ho.winner === "seat1");
-        return {
-          winningBid: ho.winningBid,
-          winner: ho.winner === null ? null : iWon ? "me" : "opponent",
-        };
-      }),
-    });
-  resetMemory();
-  const p1 = playPass(orders, [ours, opp], withHistory);
-  const p2 = playPass(orders, [opp, ours], withHistory);
-  return [p1[0] + p2[1], p1[1] + p2[0]];
-}
-
-// --- baseline bots ---------------------------------------------------------
-const markup = (m: number): BotFn => ({ order, myCap }) =>
-  order.size > myCap ? null : Math.min(order.cap, 3 + m);
-const greedyLow: BotFn = ({ order, myCap }) =>
-  order.size > myCap ? null : 3.01;
-const capBidder: BotFn = ({ order, myCap }) =>
-  order.size > myCap ? null : order.cap;
-const selectiveCap: BotFn = ({ order, myCap, ordersLeft }) =>
-  order.size > myCap || (order.cap < 16 && ordersLeft > 8)
-    ? null
-    : order.cap;
-function randomBot(seed: number): BotFn {
-  const r = mulberry(seed);
-  return ({ order, myCap }) =>
-    order.size > myCap ? null : 3.01 + r() * (order.cap - 3.01);
-}
-const selfBot: BotFn = (ctx) =>
-  bid({
-    order: { size: ctx.order.size, priceCap: ctx.order.cap },
-    myCapacity: ctx.myCap, opponentCapacity: ctx.oppCap,
-    round: ctx.round, ordersLeft: ctx.ordersLeft, seat: ctx.seat,
-  });
-
-function evaluate(
-  name: string, makeOpp: (seed: number) => BotFn,
-  matches: number, withHistory: boolean,
-) {
-  let wins = 0, draws = 0, ourSum = 0, oppSum = 0;
-  for (let seed = 1; seed <= matches; seed++) {
-    const orders = genOrders(seed * 7919);
-    const [us, them] = playMatch(orders, makeOpp(seed), withHistory);
-    ourSum += us; oppSum += them;
-    if (us > them + 1e-9) wins++;
-    else if (Math.abs(us - them) <= 1e-9) draws++;
+function makeOrders(rng: () => number): Order[] {
+  const orders: Order[] = [];
+  for (let i = 0; i < TOTAL_ROUNDS; i++) {
+    const size = 5 + Math.floor(rng() * 11); // 5..15
+    const unitPrice = 6 + rng() * 14; // density 6..20
+    const value = Math.round(size * unitPrice);
+    orders.push({ id: i, value, size, reserve: Math.round(0.35 * value) });
   }
-  console.log(
-    `${name.padEnd(22)} win ${(100 * wins / matches).toFixed(1)}%  ` +
-    `draw ${(100 * draws / matches).toFixed(1)}%  ` +
-    `avg profit us ${(ourSum / matches).toFixed(1)} vs ` +
-    `them ${(oppSum / matches).toFixed(1)}  (n=${matches})`);
-  return { winRate: wins / matches, diff: (ourSum - oppSum) / matches };
+  return orders;
 }
 
-function main() {
-  // --- unit checks ---------------------------------------------------------
-  resetMemory();
-  const b1 = bid({ order: { size: 3, priceCap: 20 }, myCapacity: 24,
-                   opponentCapacity: 24, round: 0, ordersLeft: 30, seat: 0 });
-  console.assert(b1 === null || (b1 > 3 && b1 <= 20), "valid bid", b1);
-  resetMemory();
-  console.assert(
-    bid({ order: { size: 5, priceCap: 20 }, myCapacity: 4,
-          opponentCapacity: 24, round: 0, ordersLeft: 30, seat: 0 }) === null,
-    "pass when capacity insufficient");
-  resetMemory();
-  const mono = bid({ order: { size: 2, priceCap: 25 }, myCapacity: 10,
-                     opponentCapacity: 0, round: 28, ordersLeft: 2, seat: 1 });
-  console.assert(mono === 25, "monopoly bids cap", mono);
-  resetMemory();
-  const last = bid({ order: { size: 2, priceCap: 9 }, myCapacity: 10,
-                     opponentCapacity: 10, round: 29, ordersLeft: 1, seat: 0 });
-  console.assert(last !== null && last > 3 && last <= 9,
-                 "last order: bid to win", last);
-  // total-price mode conversion
-  resetMemory();
-  const tot = bid({ order: { size: 2, totalPriceCap: 50 }, myCapacity: 10,
-                    opponentCapacity: 0, round: 28, ordersLeft: 2, seat: 0 });
-  console.assert(tot === 50, "total mode bids total cap", tot);
-  console.log("unit checks ok");
+type Baseline = (
+  order: Order,
+  remainingCapacity: number,
+  rng: () => number,
+) => number;
 
-  // --- optional tuning sweep -------------------------------------------------
-  if (process.env.TUNE) {
-    for (const ls of [0.5, 0.65, 0.75, 0.85, 0.95, 1.05]) {
-      PARAMS.lambdaScale = ls;
-      console.log(`-- lambdaScale=${ls}`);
-      evaluate("markup+5", () => markup(5), 300, true);
-      evaluate("random", (s) => randomBot(s), 300, true);
-      evaluate("capBidder", () => capBidder, 300, true);
-      evaluate("selectiveCap", () => selectiveCap, 300, true);
+const baselines: Record<string, Baseline> = {
+  greedy: (order, cap) =>
+    order.size <= cap ? Math.floor(0.85 * order.value) : 0,
+  markup: (order, cap) =>
+    order.size <= cap ? Math.floor(0.65 * order.value) : 0,
+  random: (order, cap, rng) =>
+    order.size <= cap ? Math.floor((0.4 + rng() * 0.55) * order.value) : 0,
+};
+
+interface MatchResult {
+  myProfit: number;
+  oppProfit: number;
+  myWins: number;
+}
+
+function playMatch(orders: Order[], baseline: Baseline, rng: () => number): MatchResult {
+  const strategy = new SealedBidStrategy();
+  let myCap = CAPACITY;
+  let oppCap = CAPACITY;
+  let myProfit = 0;
+  let oppProfit = 0;
+  let myWins = 0;
+  const history: HistoryEntry[] = [];
+
+  for (let round = 0; round < orders.length; round++) {
+    const order = orders[round];
+    const state: AuctionState = {
+      round,
+      totalRounds: TOTAL_ROUNDS,
+      remainingCapacity: myCap,
+      capacity: CAPACITY,
+      opponentRemainingCapacity: oppCap,
+      opponentCapacity: CAPACITY,
+      history,
+    };
+    const myBid = strategy.decideBid(state, order);
+    const oppBid = baseline(order, oppCap, rng);
+
+    // Compliance: never bid on what does not fit, never below
+    // reserve (except a 0 pass), never above value.
+    if (myBid !== 0) {
+      if (order.size > myCap) throw new Error("bid exceeds capacity");
+      if (myBid < (order.reserve ?? 0)) throw new Error("bid below reserve");
+      if (myBid > order.value) throw new Error("bid above value");
     }
-    PARAMS.lambdaScale = 0.85;
+
+    const reserve = order.reserve ?? 0;
+    const iWin = myBid >= reserve && myBid > oppBid && order.size <= myCap;
+    const oppWins =
+      !iWin && oppBid >= reserve && oppBid >= myBid && order.size <= oppCap;
+    if (iWin) {
+      myProfit += order.value - myBid;
+      myCap -= order.size;
+      myWins += 1;
+    } else if (oppWins) {
+      oppProfit += order.value - oppBid;
+      oppCap -= order.size;
+    }
+    history.push({ order, myBid, opponentBid: oppBid, won: iWin });
+  }
+  return { myProfit, oppProfit, myWins };
+}
+
+function assert(cond: boolean, msg: string): void {
+  if (!cond) throw new Error(`assertion failed: ${msg}`);
+}
+
+function main(): void {
+  // Determinism: identical state -> identical bid, every time.
+  const strategy = new SealedBidStrategy();
+  const order: Order = { id: 0, value: 200, size: 10, reserve: 70 };
+  const state: AuctionState = {
+    round: 5,
+    totalRounds: TOTAL_ROUNDS,
+    remainingCapacity: 80,
+    capacity: CAPACITY,
+    opponentRemainingCapacity: 70,
+    opponentCapacity: CAPACITY,
+    history: [],
+  };
+  const first = strategy.decideBid(state, order);
+  for (let i = 0; i < 20; i++) {
+    assert(strategy.decideBid(state, order) === first, "deterministic bid");
   }
 
-  // --- main evaluation -------------------------------------------------------
-  const N = 1000;
-  console.log(`with history in state (n=${N} matches, 2 passes each):`);
-  evaluate("markup+2 (bid 5)", () => markup(2), N, true);
-  evaluate("markup+5 (bid 8)", () => markup(5), N, true);
-  evaluate("markup+9 (bid 12)", () => markup(9), N, true);
-  evaluate("greedy 3.01", () => greedyLow, N, true);
-  evaluate("random uniform", (s) => randomBot(s), N, true);
-  evaluate("cap bidder", () => capBidder, N, true);
-  evaluate("selective cap", () => selectiveCap, N, true);
-  evaluate("markup+14 (bid 17)", () => markup(14), N, true);
-  evaluate("selective cap>=14", () => (ctx) =>
-    ctx.order.size > ctx.myCap || (ctx.order.cap < 14 && ctx.ordersLeft > 8)
-      ? null : ctx.order.cap, N, true);
-  console.log("without history (opponent inferred from capacity deltas):");
-  evaluate("markup+5 (bid 8)", () => markup(5), N, false);
-  evaluate("random uniform", (s) => randomBot(s), N, false);
-  evaluate("cap bidder", () => capBidder, N, false);
+  // Capacity: an order that does not fit is always passed.
+  assert(
+    strategy.decideBid({ ...state, remainingCapacity: 9 }, order) === 0,
+    "pass when order exceeds remaining capacity",
+  );
+
+  // Last round, opponent full: take it at the reserve price.
+  const lastRoundBid = strategy.decideBid(
+    { ...state, round: TOTAL_ROUNDS - 1, opponentRemainingCapacity: 0 },
+    order,
+  );
+  assert(lastRoundBid === 70, `last-round reserve bid, got ${lastRoundBid}`);
+
+  // Head-to-head simulation against each baseline.
+  const matches = 200;
+  for (const [name, baseline] of Object.entries(baselines)) {
+    let wins = 0;
+    let myTotal = 0;
+    let oppTotal = 0;
+    for (let m = 0; m < matches; m++) {
+      const rng = mulberry32(1000 + m * 7919);
+      const orders = makeOrders(rng);
+      const result = playMatch(orders, baseline, rng);
+      if (result.myProfit > result.oppProfit) wins += 1;
+      myTotal += result.myProfit;
+      oppTotal += result.oppProfit;
+    }
+    const winRate = wins / matches;
+    console.log(
+      `vs ${name}: win rate ${(winRate * 100).toFixed(1)}% ` +
+        `(${wins}/${matches}), avg profit us ${(myTotal / matches).toFixed(1)} ` +
+        `vs opp ${(oppTotal / matches).toFixed(1)}`,
+    );
+    assert(winRate >= 0.6, `win rate vs ${name} is ${winRate}`);
+    assert(myTotal > oppTotal, `avg profit vs ${name}`);
+  }
+
+  console.log("botarena-strategy: all tests passed");
 }
+
 main();
